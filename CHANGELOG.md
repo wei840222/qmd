@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Stream MCP HTTP subscription acknowledgements and events immediately so
+  clients can discover tools while the subscription stays open. Release the
+  subscription when the client disconnects (#21).
+
 ### Changed
 
 - Build and typecheck with stable TypeScript 7.0.2. Keep the compiler as a
@@ -11,6 +17,10 @@
 - Consolidate query syntax into the README and bundled agent reference; remove
   the duplicate `docs/SYNTAX.md` and update CLI help. Clarify expansion versus
   model-free retrieval, typed-query validation, intent handling, and MCP payloads.
+
+### Removed
+
+- Remove the retired Jules PR review workflow and its scripts.
 
 ## [2026.10.25] - 2026-10-25
 

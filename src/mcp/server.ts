@@ -11,6 +11,8 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { readFileSync } from "node:fs";
 import { join, dirname } from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "url";
 import { createMcpHandler, McpServer, ResourceTemplate } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
@@ -1411,25 +1413,70 @@ export async function startMcpHttpServer(
           : (nodeReq.method || "GET");
         const hostHeader = typeof nodeReq.headers.host === "string" ? nodeReq.headers.host : `localhost:${port}`;
         const url = `http://${hostHeader}${pathname}`;
-        const request = new Request(url, {
-          method: nodeReq.method || "GET",
-          headers: nodeHeadersToWeb(nodeReq),
-          ...(rawBody !== undefined ? { body: rawBody } : {}),
-        });
-        const response = await mcpHandler.fetch(
-          request,
-          parsedBody !== undefined ? { parsedBody } : undefined,
-        );
+        const connection = new AbortController();
+        const abort = () => connection.abort();
+        const onClose = () => {
+          if (!nodeRes.writableFinished) abort();
+        };
+        const cannotRespond = () => connection.signal.aborted || nodeReq.aborted
+          || nodeRes.headersSent || nodeRes.writableEnded || nodeRes.destroyed;
+        nodeReq.once("aborted", abort);
+        nodeRes.once("close", onClose);
+        nodeRes.once("error", abort);
 
-        nodeRes.writeHead(response.status, Object.fromEntries(response.headers));
-        nodeRes.end(Buffer.from(await response.arrayBuffer()));
-        log(`${ts()} ${nodeReq.method} /mcp ${label} (${Date.now() - reqStart}ms)`);
+        let body: ReadableStream<Uint8Array> | null = null;
+        try {
+          if (cannotRespond()) return;
+          const request = new Request(url, {
+            method: nodeReq.method || "GET",
+            headers: nodeHeadersToWeb(nodeReq),
+            signal: connection.signal,
+            ...(rawBody !== undefined ? { body: rawBody } : {}),
+          });
+          const response = await mcpHandler.fetch(
+            request,
+            parsedBody !== undefined ? { parsedBody } : undefined,
+          );
+          body = response.body;
+          if (cannotRespond()) return;
+
+          nodeRes.writeHead(response.status, Object.fromEntries(response.headers));
+          nodeRes.flushHeaders();
+          const isSse = response.headers.get("content-type")?.startsWith("text/event-stream");
+          const logRequest = () => log(`${ts()} ${nodeReq.method} /mcp ${label} (${Date.now() - reqStart}ms)`);
+          // Subscriptions can stay open indefinitely.
+          if (isSse) logRequest();
+
+          if (body) {
+            // The pipeline owns cancellation once it takes the reader lock.
+            const readable = Readable.fromWeb(body);
+            body = null;
+            await pipeline(readable, nodeRes, { signal: connection.signal });
+          } else {
+            nodeRes.end();
+          }
+          if (!isSse) logRequest();
+        } catch (err) {
+          if (!(connection.signal.aborted && err instanceof Error && "code" in err
+            && (err.code === "ABORT_ERR" || err.code === "ERR_STREAM_PREMATURE_CLOSE"))) throw err;
+        } finally {
+          nodeReq.off("aborted", abort);
+          nodeRes.off("close", onClose);
+          nodeRes.off("error", abort);
+          if (body) await body.cancel();
+        }
         return;
       }
 
       nodeRes.writeHead(404);
       nodeRes.end("Not Found");
     } catch (err) {
+      if (!(err instanceof RequestBodyTooLargeError)) console.error("HTTP handler error:", err);
+      if (nodeRes.writableEnded || nodeRes.destroyed) return;
+      if (nodeRes.headersSent) {
+        nodeRes.destroy();
+        return;
+      }
       if (err instanceof RequestBodyTooLargeError) {
         nodeReq.resume();
         nodeRes.writeHead(413, { "Content-Type": "application/json", Connection: "close" });
@@ -1440,7 +1487,6 @@ export async function startMcpHttpServer(
         }));
         return;
       }
-      console.error("HTTP handler error:", err);
       nodeRes.writeHead(500);
       nodeRes.end("Internal Server Error");
     }

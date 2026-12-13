@@ -1328,7 +1328,7 @@ environment variable) to override — `--host 0.0.0.0` is useful when the server
 runs in a container and a liveness probe connects from a non-loopback address.
 
 The HTTP server exposes these endpoints:
-- `POST /mcp` — MCP Streamable HTTP (JSON responses, stateless)
+- `POST /mcp` — Stateless MCP Streamable HTTP with JSON responses and Server-Sent Events (SSE), including long-lived subscription streams.
 - `POST /query` (alias `/search`) — structured search without the MCP protocol. Accepts the same optional `filter` object as the `query` tool (invalid filters return `400`); see [Metadata Filtering](#metadata-filtering)
 - `POST /metadata` — metadata discovery without the MCP protocol. Same body as the `metadata` tool (invalid filters return `400`); see [Metadata Discovery](#metadata-discovery)
 - `GET /health` — liveness check with uptime

@@ -13,6 +13,7 @@ import { mkdtemp, writeFile, readdir, unlink, rmdir } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { request as httpRequest } from "node:http";
+import { InMemoryServerEventBus, WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/server";
 import YAML from "yaml";
 import type { CollectionConfig } from "../src/collections.js";
 import { setConfigIndexName } from "../src/collections.js";
@@ -1330,7 +1331,7 @@ describe("MCP HTTP Transport — 2026-07-28 protocol", () => {
 
     process.env.INDEX_PATH = dbPath;
     process.env.QMD_CONFIG_DIR = configDir;
-    handle = await startMcpHttpServer(0, { quiet: true, dbPath });
+    handle = await startMcpHttpServer(0, { dbPath });
     baseUrl = `http://127.0.0.1:${handle.port}`;
   });
 
@@ -1359,6 +1360,7 @@ describe("MCP HTTP Transport — 2026-07-28 protocol", () => {
       params?: Record<string, unknown>;
     },
     headers: Record<string, string>,
+    signal?: AbortSignal,
   ): Promise<{ status: number; json: any; rawHeaders: Headers }> {
     const res = await fetch(`${baseUrl}/mcp`, {
       method: "POST",
@@ -1368,6 +1370,7 @@ describe("MCP HTTP Transport — 2026-07-28 protocol", () => {
         ...headers,
       },
       body: JSON.stringify(body),
+      signal,
     });
     return { status: res.status, json: await res.json(), rawHeaders: res.headers };
   }
@@ -1421,6 +1424,129 @@ describe("MCP HTTP Transport — 2026-07-28 protocol", () => {
     expect(toolNames).toEqual(["query", "get", "multi_get", "status", "metadata"]);
     const serverInfo = json.result._meta?.["io.modelcontextprotocol/serverInfo"];
     expect(serverInfo?.name).toBe("qmd");
+  });
+
+  test("subscriptions/listen streams before EOF, permits tools/list, and releases its listener on disconnect", async () => {
+    const connection = new AbortController();
+    const signal = AbortSignal.any([connection.signal, AbortSignal.timeout(5_000)]);
+    const notifications = { toolsListChanged: true };
+    const subscription = vi.spyOn(InMemoryServerEventBus.prototype, "subscribe");
+    const requestLog = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      const res = await fetch(`${baseUrl}/mcp`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Accept": "application/json, text/event-stream",
+          "MCP-Protocol-Version": MCP_2026,
+          "Mcp-Method": "subscriptions/listen",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 10,
+          method: "subscriptions/listen",
+          params: { notifications, _meta: mcp2026Meta },
+        }),
+        signal,
+      });
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toContain("text/event-stream");
+      const reader = res.body!.pipeThrough(new TextDecoderStream()).getReader();
+      let pending = "";
+      const readEvent = async () => {
+        while (!pending.includes("\n\n")) {
+          const { done, value } = await reader.read();
+          if (done) throw new Error("SSE closed before the next event");
+          pending += value;
+        }
+        const frameEnd = pending.indexOf("\n\n");
+        const frame = pending.slice(0, frameEnd);
+        pending = pending.slice(frameEnd + 2);
+        const data = frame.split("\n").find(line => line.startsWith("data: "));
+        if (!data) throw new Error(`SSE frame has no data: ${frame}`);
+        return JSON.parse(data.slice(6));
+      };
+
+      expect(await readEvent()).toMatchObject({
+        method: "notifications/subscriptions/acknowledged",
+        params: { notifications, _meta: { "io.modelcontextprotocol/subscriptionId": 10 } },
+      });
+      const bus = subscription.mock.contexts[0] as InMemoryServerEventBus;
+      expect(bus.listenerCount).toBe(1);
+      expect(requestLog).toHaveBeenCalledWith(expect.stringMatching(/POST \/mcp subscriptions\/listen \(\d+ms\)$/));
+
+      const { status, json, rawHeaders } = await postMcp(
+        { jsonrpc: "2.0", id: 11, method: "tools/list", params: { _meta: mcp2026Meta } },
+        { "MCP-Protocol-Version": MCP_2026, "Mcp-Method": "tools/list" },
+        signal,
+      );
+      expect(status).toBe(200);
+      expect(rawHeaders.get("content-type")).toContain("application/json");
+      expect(json.result.tools).toContainEqual(expect.objectContaining({ name: "query" }));
+
+      bus.publish({ kind: "tools_list_changed" });
+      expect(await readEvent()).toMatchObject({ method: "notifications/tools/list_changed" });
+
+      connection.abort();
+      await vi.waitFor(() => expect(bus.listenerCount).toBe(0));
+    } finally {
+      connection.abort();
+      requestLog.mockRestore();
+      subscription.mockRestore();
+    }
+  });
+
+  function postLegacyNotification(signal = AbortSignal.timeout(5_000)): Promise<Response> {
+    return fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Accept": "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+      signal,
+    });
+  }
+
+  test("legacy initialized notification returns an empty 202 response", async () => {
+    const res = await postLegacyNotification();
+    expect(res.status).toBe(202);
+    expect(await res.text()).toBe("");
+  });
+
+  test.each([200, 204])("MCP HTTP bridge completes an empty %i response", async (status) => {
+    const upstream = vi.spyOn(WebStandardStreamableHTTPServerTransport.prototype, "handleRequest")
+      .mockResolvedValueOnce(new Response(status === 204 ? null : "", { status }));
+    try {
+      const res = await postLegacyNotification();
+      expect(res.status).toBe(status);
+      expect(await res.text()).toBe("");
+    } finally {
+      upstream.mockRestore();
+    }
+  });
+
+  test("an MCP stream error after sending SSE headers closes the response", async () => {
+    const stream = new TransformStream<Uint8Array>();
+    const upstream = vi.spyOn(WebStandardStreamableHTTPServerTransport.prototype, "handleRequest")
+      .mockResolvedValueOnce(new Response(stream.readable, { headers: { "Content-Type": "text/event-stream" } }));
+    const connection = new AbortController();
+    const requestLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const res = await postLegacyNotification(AbortSignal.any([connection.signal, AbortSignal.timeout(5_000)]));
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toBe("text/event-stream");
+
+      const error = new Error("upstream SSE failed");
+      await stream.writable.abort(error);
+      await expect(res.text()).rejects.toThrow("terminated");
+      expect(requestLog).toHaveBeenCalledWith("HTTP handler error:", error);
+      const health = await fetch(`${baseUrl}/health`);
+      expect(health.status).toBe(200);
+      await health.text();
+    } finally {
+      connection.abort();
+      requestLog.mockRestore();
+      upstream.mockRestore();
+    }
   });
 
   test.each([
